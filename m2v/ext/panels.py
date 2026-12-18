@@ -5,10 +5,23 @@ This class creates and manages the main panel interface for the MIDI to Visuals
 """
 
 import os
+import tomllib
 from typing import ClassVar
 
 import bpy  # type: ignore  # pylint: disable=import-error
 from bpy_extras.io_utils import ImportHelper  # type: ignore  # pylint: disable=import-error
+
+def _read_version() -> str:
+    """Read the add-on version from blender_manifest.toml (single source of truth)."""
+    manifest = os.path.join(os.path.dirname(os.path.dirname(__file__)), "blender_manifest.toml")
+    try:
+        with open(manifest, "rb") as f:
+            return tomllib.load(f).get("version", "?")
+    except (OSError, tomllib.TOMLDecodeError):
+        return "?"
+
+
+M2V_VERSION = _read_version()
 
 ANIMATION_STYLES = {
     "barGraph": [
@@ -115,6 +128,12 @@ class M2V_Properties(bpy.types.PropertyGroup):  # pylint: disable=invalid-name
         default="*",
     )
 
+    generate_log: bpy.props.BoolProperty(
+        name="Generate Log",
+        description="Write a log to the console and to a .log file next to the MIDI file",
+        default=False,
+    )
+
 
 class OT_OpenMidiFile(bpy.types.Operator, ImportHelper):  # pylint: disable=invalid-name
     """Open MIDI File operator."""
@@ -139,7 +158,7 @@ class M2V_PT_MainPanel(bpy.types.Panel):  # pylint: disable=invalid-name
     generator. Located in the 3D View's sidebar under the 'M2V' category.
     """
 
-    bl_label = "M2V - MIDI to Visuals"
+    bl_label = f"M2V - MIDI to Visuals v{M2V_VERSION}"
     bl_idname = "M2V_PT_MainPanel"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -159,6 +178,7 @@ class M2V_PT_MainPanel(bpy.types.Panel):  # pylint: disable=invalid-name
         box.prop(m2b, "animation_type")
         box.prop(m2b, "animation_style")
         box.prop(m2b, "track_mask")
+        box.prop(m2b, "generate_log")
 
         row = layout.row()
         row.scale_y = 2.0

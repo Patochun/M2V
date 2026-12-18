@@ -75,7 +75,7 @@ class OT_GenerateAnimation(bpy.types.Operator):  # pylint: disable=invalid-name
                 time_start = time()
 
                 # Core M2V logic
-                init_log(paths["log"], ctx)
+                init_log(paths["log"], ctx, enabled=m2b.generate_log)
                 init_collections(ctx)
                 init_materials()
                 ctx.fps = scene.render.fps

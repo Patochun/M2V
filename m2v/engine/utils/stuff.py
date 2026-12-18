@@ -7,8 +7,11 @@ import bpy  # type: ignore  # pylint: disable=import-error
 from ..context import AnimationContext, get_animation_context
 
 
-def init_log(log_file: str, ctx: AnimationContext) -> None:
-    """Open log file for append."""
+def init_log(log_file: str, ctx: AnimationContext, enabled: bool = True) -> None:
+    """Enable logging and open the log file (overwritten). Does nothing if disabled."""
+    ctx.log_enabled = enabled
+    if not enabled:
+        return
     ctx.f_log = open(  # pylint: disable=consider-using-with
         log_file, "w+", encoding="utf-8"
     )
@@ -23,6 +26,8 @@ def w_log(to_log: str, ctx: AnimationContext | None = None) -> None:
     """
     if ctx is None:
         ctx = get_animation_context()
+    if not ctx.log_enabled:
+        return
     print(to_log)
     if ctx.f_log is not None:
         ctx.f_log.write(to_log + "\n")
@@ -32,6 +37,7 @@ def end_log(ctx: AnimationContext) -> None:
     """Close log file."""
     if ctx.f_log is not None:
         ctx.f_log.close()
+        ctx.f_log = None
 
 
 def parse_range_from_tracks(range_str: str, ctx: AnimationContext | None = None) -> tuple:
@@ -265,4 +271,4 @@ def load_audio(audio_path_str: str) -> None:
         name="Audio", filepath=audio_path_str, channel=1, frame_start=0
     )
 
-    print(f"Audio file loaded into VSE: {audio_path_str}")
+    w_log(f"Audio file loaded into VSE: {audio_path_str}")

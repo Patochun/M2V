@@ -21,6 +21,7 @@ class AnimationContext:
         self.master_loc_collection: Any = None
         self.hidden_collection: Any = None
         self.f_log: Any = None
+        self.log_enabled: bool = False
 
 
 _current_context: ContextVar[AnimationContext | None] = ContextVar(
@@ -63,8 +64,13 @@ def with_animation_context():
     Yields:
         AnimationContext: The current animation context
     """
-    token = _current_context.set(AnimationContext())
+    ctx = AnimationContext()
+    token = _current_context.set(ctx)
     try:
-        yield get_animation_context()
+        yield ctx
     finally:
+        # Always release the log file, even if generation failed midway
+        if ctx.f_log is not None:
+            ctx.f_log.close()
+            ctx.f_log = None
         _current_context.reset(token)
