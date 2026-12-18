@@ -6,6 +6,8 @@ in Blender. It handles initialization of collections, materials, and nodes, proc
 MIDI data, and generates the final animation based on user-selected parameters.
 """
 
+import os
+import traceback
 from math import ceil
 from time import time
 
@@ -61,10 +63,24 @@ class OT_GenerateAnimation(bpy.types.Operator):  # pylint: disable=invalid-name
         scene = context.scene
         m2b = scene.m2b
 
+        # Resolve Blender relative paths ("//...") to absolute paths
+        midi_path = bpy.path.abspath(m2b.midi_file) if m2b.midi_file else ""
+        audio_path = bpy.path.abspath(m2b.audio_file) if m2b.audio_file else ""
+
+        if not midi_path:
+            self.report({"ERROR"}, "No MIDI file selected")
+            return {"CANCELLED"}
+        if not os.path.isfile(midi_path):
+            self.report({"ERROR"}, f"MIDI file not found: {midi_path}")
+            return {"CANCELLED"}
+        if audio_path and not os.path.isfile(audio_path):
+            self.report({"WARNING"}, f"Audio file not found, ignored: {audio_path}")
+            audio_path = ""
+
         paths = {
-            "midi": m2b.midi_file,
-            "audio": m2b.audio_file,
-            "log": m2b.midi_file + ".log",
+            "midi": midi_path,
+            "audio": audio_path,
+            "log": midi_path + ".log",
         }
 
         try:
@@ -76,13 +92,16 @@ class OT_GenerateAnimation(bpy.types.Operator):  # pylint: disable=invalid-name
 
                 # Core M2V logic
                 init_log(paths["log"], ctx, enabled=m2b.generate_log)
+
+                # Read MIDI first: an invalid file must fail before the scene is modified
+                midi_file, _, ctx.tracks = read_midi_file(paths["midi"])
+
                 init_collections(ctx)
                 init_materials()
                 ctx.fps = scene.render.fps
 
-                load_audio(paths["audio"])
-
-                midi_file, _, ctx.tracks = read_midi_file(paths["midi"])
+                if paths["audio"]:
+                    load_audio(paths["audio"])
 
                 w_log(f"Midi type = {midi_file.midi_format}", ctx)
                 w_log(f"animation type = {m2b.animation_type}", ctx)
@@ -115,6 +134,8 @@ class OT_GenerateAnimation(bpy.types.Operator):  # pylint: disable=invalid-name
 
             self.report({"INFO"}, "Animation generated successfully")
             return {"FINISHED"}
-        except RuntimeError as e:
-            self.report({"ERROR"}, f"Error: {e!s}")
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            # Full traceback in the console for debugging, short message in the UI
+            traceback.print_exc()
+            self.report({"ERROR"}, f"M2V: {e!s}")
             return {"CANCELLED"}

@@ -27,7 +27,7 @@ def animate(animation, track_mask, animation_type):
         animation_type: The specific type/style of the selected animation
 
     Raises:
-        None: Prints "Invalid animation type" message if animation parameter is not recognized
+        ValueError: If the animation parameter is not recognized
 
     Returns:
         None: Creates the specified animation in Blender
@@ -47,4 +47,4 @@ def animate(animation, track_mask, animation_type):
     elif animation == "lightShow":
         create_light_show(track_mask=track_mask, type_anim=animation_type)
     else:
-        print("Invalid animation type")
+        raise ValueError(f"Invalid animation type: {animation}")

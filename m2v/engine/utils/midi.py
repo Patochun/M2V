@@ -17,6 +17,7 @@ TODO:
 """
 
 import mmap
+import os
 import struct
 from dataclasses import dataclass, field
 from os import SEEK_CUR
@@ -704,13 +705,29 @@ def parse_channel_event(delta_time, status, memory_map):
         return NoteOffEvent(delta_time, channel, event.note, 0)
     return event
 
+@dataclass
+class UnknownMetaEvent:
+    """Meta event of a type this parser does not handle (payload skipped)."""
+
+    delta_time: int
+    event_type: int
+
+
 def parse_meta_event(delta_time, memory_map):
-    """Parse a MIDI meta event and its variable-length payload."""
+    """Parse a MIDI meta event and its variable-length payload.
+
+    Known events read their own payload: in real-world files the declared
+    length of fixed-size events (end of track, time signature...) is often
+    wrong, so it is not trusted for them. Unknown meta types are skipped
+    using their declared length.
+    """
     event_type = struct.unpack("B", memory_map.read(1))[0]
     length = unpack_vlq(memory_map)
-    event_class = meta_event_by_type[event_type]
-    event = event_class.from_memory_map(delta_time, length, memory_map)
-    return event
+    event_class = meta_event_by_type.get(event_type)
+    if event_class is None:
+        memory_map.seek(min(memory_map.tell() + length, memory_map.size()))
+        return UnknownMetaEvent(delta_time, event_type)
+    return event_class.from_memory_map(delta_time, length, memory_map)
 
 def parse_sys_ex_event(delta_time, status, memory_map):
     """Parse a system-exclusive or escape-sequence event."""
@@ -721,22 +738,31 @@ def parse_sys_ex_event(delta_time, status, memory_map):
         return EscapeSequenceEvent.from_memory_map(delta_time, length, memory_map)
 
 def parse_event(memory_map, parse_state):
-    """Parse one MIDI event, honoring the stream's running status."""
+    """Parse one MIDI event, honoring the stream's running status.
+
+    Any status byte (meta and SysEx included) becomes the running status.
+    This is looser than the spec, but it is what real-world files tested
+    with M2V rely on.
+    """
     delta_time = unpack_vlq(memory_map)
     status = struct.unpack("B", memory_map.read(1))[0]
 
     if status & 0x80:
-        parse_state.runningStatus = status
+        parse_state.running_status = status
     else:
+        # Data byte: reuse previous status (running status)
         memory_map.seek(-1, SEEK_CUR)
+        if not parse_state.running_status:
+            raise ValueError("data byte without running status")
 
-    running_status = parse_state.runningStatus
+    running_status = parse_state.running_status
     if running_status == 0xFF:
         return parse_meta_event(delta_time, memory_map)
-    elif running_status == 0xF0 or running_status == 0xF7:
+    if running_status in (0xF0, 0xF7):
         return parse_sys_ex_event(delta_time, running_status, memory_map)
-    elif running_status >= 0x80:
-        return parse_channel_event(delta_time, running_status, memory_map)
+    if running_status >= 0xF0:
+        raise ValueError(f"unsupported status byte 0x{running_status:02X}")
+    return parse_channel_event(delta_time, running_status, memory_map)
 
 @dataclass
 class MidiParseState:
@@ -744,22 +770,40 @@ class MidiParseState:
 
     running_status: int = 0
 
-def parse_events(memory_map):
-    """Read events from a track through its end-of-track marker."""
+def parse_events(memory_map, declared_end):
+    """Read events from a track until its end-of-track marker.
+
+    The declared chunk length is unreliable in real-world files (often too
+    short), so reading continues past it. Reading stops at the end of the
+    file, or at the declared end if a new track chunk starts there (track
+    with a missing end-of-track marker).
+    """
     events = []
     parse_state = MidiParseState()
-    while True:
+    size = memory_map.size()
+    while memory_map.tell() < size:
+        pos = memory_map.tell()
+        if pos == declared_end and memory_map[pos:pos + 4] == b"MTrk":
+            break
         event = parse_event(memory_map, parse_state)
         events.append(event)
         if isinstance(event, EndOfTrackEvent):
             break
     return events
 
-def parse_track_header(memory_map):
-    """Read a track chunk header and return its declared byte length."""
-    memory_map.read(4).decode('latin-1')
+def _is_track_id(chunk_id):
+    """True for "MTrk", tolerating one corrupted character (e.g. "MT2k")."""
+    return len(chunk_id) == 4 and sum(a != b for a, b in zip(chunk_id, b"MTrk")) <= 1
+
+def _is_alien_id(chunk_id):
+    """True for a plausible non-track chunk id (4 ASCII letters/digits)."""
+    return len(chunk_id) == 4 and chunk_id.isalnum() and chunk_id.isascii()
+
+def parse_chunk_header(memory_map):
+    """Read a chunk header and return its 4-char id and declared byte length."""
+    chunk_id = memory_map.read(4).decode('latin-1')
     chunk_length = struct.unpack(">I", memory_map.read(4))[0]
-    return chunk_length
+    return chunk_id, chunk_length
 
 @dataclass
 class MidiTrack:
@@ -769,23 +813,70 @@ class MidiTrack:
 
     @classmethod
     def from_memory_map(cls, memory_map):
-        """Parse one track chunk from the MIDI stream."""
-        parse_track_header(memory_map)
-        events = parse_events(memory_map)
-        return cls(events)
+        """Parse the next track chunk, skipping any unknown chunk before it.
+
+        Returns None if the end of file is reached before a track chunk.
+        """
+        size = memory_map.size()
+        while memory_map.tell() + 8 <= size:
+            pos = memory_map.tell()
+            raw_id = memory_map[pos:pos + 4]
+            if not _is_track_id(raw_id) and not _is_alien_id(raw_id):
+                # Garbage between chunks (e.g. extra bytes after an
+                # end-of-track): resynchronise on the next track chunk
+                next_track = memory_map.find(b"MTrk", pos + 1)
+                if next_track == -1:
+                    return None
+                memory_map.seek(next_track)
+                continue
+            _, chunk_length = parse_chunk_header(memory_map)
+            start = memory_map.tell()
+            declared_end = start + chunk_length
+            if not _is_track_id(raw_id):
+                # Alien chunk: allowed by the spec, must be ignored
+                memory_map.seek(min(declared_end, size))
+                continue
+            events = parse_events(memory_map, declared_end)
+            # If the declared length points further to a valid chunk header,
+            # trust it (skips trailing bytes after the end-of-track marker)
+            if memory_map.tell() < declared_end <= size - 4:
+                next_id = memory_map[declared_end:declared_end + 4]
+                if _is_track_id(next_id) or _is_alien_id(next_id):
+                    memory_map.seek(declared_end)
+            return cls(events)
+        return None
 
 def parse_header(memory_map):
     """Parse the MIDI file header and return format, track count, and PPQN."""
-    memory_map.read(4).decode('latin-1')
-    _ = struct.unpack(">I", memory_map.read(4))[0]
+    chunk_id, header_length = parse_chunk_header(memory_map)
+    if chunk_id != "MThd" or header_length < 6:
+        raise ValueError("missing MThd header")
+    header_start = memory_map.tell()
     midi_format = struct.unpack(">H", memory_map.read(2))[0]
     tracks_count = struct.unpack(">H", memory_map.read(2))[0]
     ppqn = struct.unpack(">H", memory_map.read(2))[0]
+    if midi_format not in (0, 1, 2):
+        raise ValueError(f"unsupported format {midi_format}")
+    if ppqn & 0x8000:
+        # SMPTE division: high byte = -frames per second, low byte = ticks per frame
+        frames_per_second = 256 - (ppqn >> 8)
+        ticks_per_frame = ppqn & 0xFF
+        if frames_per_second <= 0 or ticks_per_frame == 0:
+            raise ValueError("invalid SMPTE time division")
+    elif ppqn == 0:
+        raise ValueError("time division is 0")
+    memory_map.seek(header_start + header_length)
     return midi_format, tracks_count, ppqn
 
 def parse_tracks(memory_map, tracks_count):
-    """Parse the declared number of MIDI track chunks."""
-    return [MidiTrack.from_memory_map(memory_map) for i in range(tracks_count)]
+    """Parse the declared number of MIDI track chunks (fewer if file is short)."""
+    tracks = []
+    for _ in range(tracks_count):
+        track = MidiTrack.from_memory_map(memory_map)
+        if track is None:
+            break
+        tracks.append(track)
+    return tracks
 
 @dataclass
 class MIDIFile:
@@ -796,16 +887,31 @@ class MIDIFile:
     tempo: int
     tracks: list[MidiTrack]
 
+    @property
+    def smpte_seconds_per_tick(self):
+        """Fixed tick duration for SMPTE-timed files, None for PPQN files."""
+        if not self.ppqn & 0x8000:
+            return None
+        frames_per_second = 256 - (self.ppqn >> 8)
+        if frames_per_second == 29:
+            frames_per_second = 29.97  # drop-frame
+        return 1 / (frames_per_second * (self.ppqn & 0xFF))
+
     @classmethod
     def from_file(cls, file_path):
         """Read a MIDI file from disk and parse its header and tracks."""
         with open(file_path, "rb") as f:
-            memory_map = mmap.mmap(f.fileno(), 0, access = mmap.ACCESS_READ)
-            midi_format, tracks_count, ppqn = parse_header(memory_map)
-            tracks = parse_tracks(memory_map, tracks_count)
-            memory_map.close()
-            tempo = -1 # initialisation
-            return cls(midi_format, ppqn, tempo, tracks)
+            if os.fstat(f.fileno()).st_size < 14:
+                raise ValueError("Invalid MIDI file: file too small")
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as memory_map:
+                try:
+                    midi_format, tracks_count, ppqn = parse_header(memory_map)
+                    tracks = parse_tracks(memory_map, tracks_count)
+                except (struct.error, ValueError) as e:
+                    # struct.error / mmap seek errors come from truncated data
+                    raise ValueError(f"Invalid MIDI file: {e}") from e
+        tempo = -1 # initialisation
+        return cls(midi_format, ppqn, tempo, tracks)
 
 @dataclass
 class TempoEventRecord:
@@ -820,6 +926,7 @@ class TempoMap:
 
     def __init__(self, midi_file):
         self.ppqn = midi_file.ppqn
+        self.smpte_seconds_per_tick = midi_file.smpte_seconds_per_tick
         self.midi_format = midi_file.midi_format
         self.compute_tempo_tracks(midi_file)
 
@@ -828,7 +935,7 @@ class TempoMap:
         tracks = midi_file.tracks
         if midi_file.midi_format == 1:
             tracks = tracks[0:1]
-        self.tempo_tracks = [[] * len(tracks)]
+        self.tempo_tracks = [[] for _ in tracks] or [[]]
         for track_index, track in enumerate(tracks):
             time_in_ticks = 0
             time_in_seconds = 0
@@ -842,6 +949,9 @@ class TempoMap:
 
     def time_in_ticks_to_seconds(self, track_index, time_in_ticks):
         """Convert a track's tick position to seconds."""
+        if self.smpte_seconds_per_tick is not None:
+            # SMPTE timing is absolute: tempo events do not apply
+            return time_in_ticks * self.smpte_seconds_per_tick
         track_index = track_index if self.midi_format != 1 else 0
         tempo_events = self.tempo_tracks[track_index]
         def match_function(event):
@@ -895,7 +1005,10 @@ class TrackState:
     def get_corresponding_note_on_record(self, event):
         """Match a note-off event to its active note-on record."""
         key = (event.channel, event.note)
-        note_on_record = self.note_on_table[key]
+        note_on_record = self.note_on_table.get(key)
+        if note_on_record is None:
+            # Note Off without matching Note On: ignore it
+            return None
         if note_on_record.number_of_notes == 1:
             del self.note_on_table[key]
             return note_on_record
@@ -909,7 +1022,9 @@ def read_midi_file(path):
     tempo_map = TempoMap(midi_file)
     # set tempo to tempo value if fixe for all midi_file
     if len(tempo_map.tempo_tracks) == 1:
-        tempo = tempo_map.tempo_tracks[0][0].tempo
+        first_tempos = tempo_map.tempo_tracks[0]
+        # No tempo event means default tempo: 120 BPM = 500000 µs per quarter note
+        tempo = first_tempos[0].tempo if first_tempos else 500_000
     else:
         tempo = 0
     midi_file.tempo = tempo
@@ -948,11 +1063,11 @@ def read_midi_file(path):
                 notes.append(MIDINote(event.channel, event.note, start_time, end_time, velocity))
                 min_duration_in_ticks = min(min_duration_in_ticks,
                                             track_state.time_in_ticks - note_on_record.ticks)
-        if bool(notes_used):
+        if notes:
             working_tracks.append(MIDITrack(track_name, track_index_used, min_note,
                                   max_note, min_velo, max_velo, notes, notes_used))
             track_index_used += 1
-    if midi_file.midi_format == 0:
+    if midi_file.midi_format == 0 and working_tracks:
         track_index_used = 0
         tracks = []
         for channel in range(16):
@@ -971,11 +1086,14 @@ def read_midi_file(path):
                     max_velo = max(max_velo, note.velocity)
                     if note.note_number not in notes_used:
                         notes_used.append(note.note_number)
-            if bool(notes_used):
+            if notes:
                 tracks.append(MIDITrack(f"{working_tracks[0].name}-ch{channel}", track_index_used,
                                         min_note, max_note, min_velo, max_velo, notes, notes_used))
                 track_index_used += 1
     else:
         tracks = working_tracks
+
+    if not tracks:
+        raise ValueError("No playable notes found in MIDI file")
 
     return midi_file, tempo_map, tracks

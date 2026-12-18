@@ -91,21 +91,28 @@ def parse_range_from_tracks(range_str: str, ctx: AnimationContext | None = None)
     tracks = ctx.tracks
     w_log(f"Track filter used = {range_str}", ctx)
 
-    numbers = []
-    if range_str == "*":
-        numbers = list(range(len(tracks)))
-    else:
-        segments = range_str.split(",")
+    range_str = range_str.strip()
+    if not range_str:
+        raise ValueError("Track selection is empty (use '*' for all tracks)")
 
-        for segment in segments:
-            match = re.match(r"^(\d+)-(\d+)$", segment)
+    numbers = set()
+    if range_str == "*":
+        numbers = set(range(len(tracks)))
+    else:
+        for segment in range_str.split(","):
+            segment = segment.strip()
+            if not segment:
+                continue  # tolerate "1,,3" or a trailing comma
+            match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", segment)
             if match:
-                start, end = map(int, match.groups())
-                numbers.extend(range(start, end + 1))
-            elif re.match(r"^\d+$", segment):
-                numbers.append(int(segment))
+                start, end = sorted(map(int, match.groups()))
+                numbers.update(range(start, end + 1))
+            elif segment.isdigit():
+                numbers.add(int(segment))
             else:
-                raise ValueError(f"Invalid format : {segment}")
+                raise ValueError(
+                    f"Invalid track selection '{segment}' (expected e.g. '0-5,7,9-12' or '*')"
+                )
 
     note_min = 1000
     note_max = 0
@@ -121,6 +128,12 @@ def parse_range_from_tracks(range_str: str, ctx: AnimationContext | None = None)
         list_of_selected_tracks.append(track_index)
         note_min = min(note_min, track.min_note)
         note_max = max(note_max, track.max_note)
+
+    if effective_track_count == 0:
+        raise ValueError(
+            f"Track selection '{range_str}' matches no track "
+            f"(available tracks: 0-{len(tracks) - 1})"
+        )
 
     tracks_selected = tracks_selected[:-1]
     w_log(f"Track selected are = {tracks_selected}", ctx)
@@ -215,6 +228,9 @@ def determine_global_ranges(ctx: AnimationContext) -> tuple:
         "time_max": 0,
         "note_mid_range": 0,
     }
+
+    if not ctx.tracks:
+        raise ValueError("No track with notes to animate")
 
     for track in ctx.tracks:
         stats.update(

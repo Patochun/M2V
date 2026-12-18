@@ -68,14 +68,14 @@ def update_animation_style(_self, context):
     current_type = m2b.animation_type
     styles = ANIMATION_STYLES.get(current_type, [])
 
-    if m2b.animation_style not in [style[0] for style in styles]:
-        m2b.animation_style = styles[0][0] if styles else ""
+    if styles and m2b.animation_style not in [style[0] for style in styles]:
+        m2b.animation_style = styles[0][0]
 
 
 def update_midi_file(_self, context):
     """Callback to update midi file."""
     m2b = context.scene.m2b
-    current_midi_file = m2b.midi_file
+    current_midi_file = bpy.path.abspath(m2b.midi_file)
     name_without_ext = os.path.splitext(current_midi_file)[0]
     current_audio_file = name_without_ext + ".mp3"
     if os.path.exists(current_audio_file):
